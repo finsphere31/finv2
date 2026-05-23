@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # FinSphere — Professional Multi-Tenant Finance Management System
 
 ## What Was Fixed & Added in This Update
@@ -121,3 +122,6 @@ finsphere/
     ├── utils/               api.js (Axios + helpers)
     └── App.jsx
 ```
+=======
+# finspherev1
+>>>>>>> 334e7e925b46f4390d6b6c7d7693effba21bb3ee
