@@ -33,6 +33,7 @@ export function AuthProvider({ children }) {
       isAdmin:      user?.role === 'admin' || user?.role === 'superadmin',
       isSuperAdmin: user?.role === 'superadmin',
       isAgent:      user?.role === 'agent',
+      assignedAccounts: user?.assignedAccounts || [],
     }}>
       {children}
     </AuthContext.Provider>

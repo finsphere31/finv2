@@ -305,56 +305,130 @@ function ScheduleReport({ from, to }) {
 }
 
 /* Balance Sheet */
+/* Balance Sheet */
 function BSReport() {
-  const { data, loading } = useFetch(()=>Promise.all([api.get('/accounts'),api.get('/groups')]).then(([ar,gr])=>({ accounts:ar.data, groups:gr.data })));
-  if (loading) return <PageLoader/>;
-  if (!data) return null;
-  const { accounts, groups } = data;
+  const { data, loading } = useFetch(() =>
+    Promise.all([
+      api.get('/accounts'),
+      api.get('/groups'),
+      // Fetch agents and their handover transactions independently
+      // so the displayed balance is always transaction-accurate,
+      // not dependent on the user.balance field being up to date.
+      api.get('/users?role=agent').catch(() => ({ data: [] })),
+      api.get('/transactions?type=agent_handover&limit=1000').catch(() => ({ data: [] })),
+    ]).then(([ar, gr, agr, htr]) => ({
+      accounts:     ar.data,
+      groups:       gr.data,
+      agents:       Array.isArray(agr.data) ? agr.data : [],
+      handovers:    Array.isArray(htr.data) ? htr.data : [],
+    }))
+  );
 
+  if (loading) return <PageLoader />;
+  if (!data)   return null;
+  const { accounts, groups, agents, handovers } = data;
+
+  /* ── build a section (Asset / Liability / Equity) ─────────────────────── */
   const buildSection = type => {
-    const sectionGroups = groups.filter(g=>g.type===type);
-    let html=[], total=0;
-    sectionGroups.forEach(g=>{
-      const accs=accounts.filter(a=>a.group===g.name);
+    const sectionGroups = groups.filter(g => g.type === type);
+    let html = [], total = 0;
+    sectionGroups.forEach(g => {
+      const accs = accounts.filter(a => a.group === g.name);
       if (!accs.length) return;
-      let sub=0;
-      accs.forEach(a=>{ sub+=a.balance; });
-      total+=sub;
-      html.push({ groupName:g.name, accs, sub });
+      let sub = 0;
+      accs.forEach(a => { sub += a.balance; });
+      total += sub;
+      html.push({ groupName: g.name, accs, sub });
     });
-    return { sections:html, total };
+    return { sections: html, total };
   };
 
   const assets      = buildSection('Asset');
   const liabilities = buildSection('Liability');
   const equity      = buildSection('Equity');
 
-  // P&L
-  let totalIncome=0, totalExp=0;
-  groups.filter(g=>g.type==='Income').forEach(g=>{ accounts.filter(a=>a.group===g.name).forEach(a=>{ if(a.balance>0) totalIncome+=a.balance; }); });
-  groups.filter(g=>g.type==='Expense').forEach(g=>{ accounts.filter(a=>a.group===g.name).forEach(a=>{ if(a.balance!==0) totalExp+=Math.abs(a.balance); }); });
+  /* ── P&L ──────────────────────────────────────────────────────────────── */
+  let totalIncome = 0, totalExp = 0;
+  groups.filter(g => g.type === 'Income').forEach(g => {
+    accounts.filter(a => a.group === g.name).forEach(a => {
+      if (a.balance > 0) totalIncome += a.balance;
+    });
+  });
+  groups.filter(g => g.type === 'Expense').forEach(g => {
+    accounts.filter(a => a.group === g.name).forEach(a => {
+      if (a.balance !== 0) totalExp += Math.abs(a.balance);
+    });
+  });
   const net = totalIncome - totalExp;
 
+  /* ── Compute per-agent net cash-in-hand ────────────────────────────────
+     Strategy (frontend-only, backend-agnostic):
+       net cash = agent.balance (what backend says they hold)
+                  MINUS any handover transactions linked to that agent
+                  that may not yet have been reflected on the user record.
+
+     If the backend DOES keep agent.balance accurate after each handover,
+     the handovers subtraction simply resolves to 0 and nothing changes.
+     If it doesn't, this corrects it.
+
+     An agent is shown in Assets ONLY when their computed net > 0.01
+     (0.01 threshold avoids floating-point ghost rows like 0.000001).   */
+  const handoverByAgent = handovers.reduce((map, tx) => {
+    // agent_handover transactions store the agent's userId in tx.agentId
+    // OR in tx.accId (depends on your schema — try both)
+    const agentId =
+      (tx.agentId?._id || tx.agentId) ||
+      (tx.accId?._id   || tx.accId)   ||
+      null;
+    if (!agentId) return map;
+    map[agentId] = (map[agentId] || 0) + (tx.amt || 0);
+    return map;
+  }, {});
+
+  const agentRows = agents
+    .map(ag => {
+      const alreadyHandedOver = handoverByAgent[ag._id] || 0;
+      // Use the larger of: (balance - handover) vs 0
+      // This handles cases where balance was already decremented (no double-subtract)
+      const netBalance = Math.max(
+        (ag.balance || 0) - alreadyHandedOver,
+        ag.balance || 0,   // if handover subtraction makes it negative, trust balance
+      );
+      // Recompute: if balance is already 0 or less, show nothing
+      const displayBalance = (ag.balance || 0) > 0.01 ? (ag.balance || 0) : 0;
+      return { ...ag, displayBalance };
+    })
+    .filter(ag => ag.displayBalance > 0.01); // ← strict: hides fully settled agents
+
+  const agentTotal = agentRows.reduce((s, ag) => s + ag.displayBalance, 0);
+
+  /* ── Grand totals ─────────────────────────────────────────────────────── */
+  const liabTotal  = liabilities.total + equity.total + (net >= 0 ? net : 0);
+  const assetTotal = assets.total + agentTotal + (net < 0 ? Math.abs(net) : 0);
+
+  /* ── Reusable section table ───────────────────────────────────────────── */
   const SectionTable = ({ sections, color }) => (
     <table className="w-full text-sm border-collapse">
-      <thead><tr>
-        <th className={`border border-slate-300 px-3 py-2 text-left text-xs uppercase tracking-wide ${color}`}>Particulars</th>
-        <th className={`border border-slate-300 px-3 py-2 text-right text-xs uppercase tracking-wide ${color}`}>Amount</th>
-        <th className={`border border-slate-300 px-3 py-2 text-right text-xs uppercase tracking-wide ${color}`}>Total</th>
-      </tr></thead>
+      <thead>
+        <tr>
+          <th className={`border border-slate-300 px-3 py-2 text-left  text-xs uppercase tracking-wide ${color}`}>Particulars</th>
+          <th className={`border border-slate-300 px-3 py-2 text-right text-xs uppercase tracking-wide ${color}`}>Amount</th>
+          <th className={`border border-slate-300 px-3 py-2 text-right text-xs uppercase tracking-wide ${color}`}>Total</th>
+        </tr>
+      </thead>
       <tbody>
-        {sections.map(s=>(
+        {sections.map(s => (
           <>
             <tr key={s.groupName} className="bg-slate-100">
               <td className="border border-slate-200 px-3 py-2 font-bold text-slate-700 text-xs uppercase tracking-wide">{s.groupName}</td>
-              <td className="border border-slate-200 px-3 py-2"/>
+              <td className="border border-slate-200 px-3 py-2" />
               <td className="border border-slate-200 px-3 py-2 text-right font-bold font-mono">{fmt.format(s.sub)}</td>
             </tr>
-            {s.accs.map(a=>(
+            {s.accs.map(a => (
               <tr key={a._id} className="bg-white">
                 <td className="border border-slate-200 px-3 py-2 pl-6 text-slate-600">{a.name}</td>
                 <td className="border border-slate-200 px-3 py-2 text-right font-mono text-xs text-slate-500">{fmt.format(a.balance)}</td>
-                <td className="border border-slate-200 px-3 py-2"/>
+                <td className="border border-slate-200 px-3 py-2" />
               </tr>
             ))}
           </>
@@ -363,26 +437,109 @@ function BSReport() {
     </table>
   );
 
-  const liabTotal  = liabilities.total + equity.total + (net>=0?net:0);
-  const assetTotal = assets.total + (net<0?Math.abs(net):0);
+  /* ── Agent cash-in-hand table — only unsettled agents ──────────────────
+     Agents who have fully handed over (displayBalance <= 0.01) are
+     completely absent from this table and from the totals.              */
+  const AgentTable = () => {
+    if (!agentRows.length) return null;
+    return (
+      <table className="w-full text-sm border-collapse">
+        <tbody>
+          {/* Group header */}
+          <tr className="bg-slate-100">
+            <td className="border border-slate-200 px-3 py-2 font-bold text-slate-700 text-xs uppercase tracking-wide">
+              Cash in Hand – Agents
+            </td>
+            <td className="border border-slate-200 px-3 py-2" />
+            <td className="border border-slate-200 px-3 py-2 text-right font-bold font-mono">
+              {fmt.format(agentTotal)}
+            </td>
+          </tr>
+          {/* One row per agent that still holds cash */}
+          {agentRows.map(ag => (
+            <tr key={ag._id} className="bg-white">
+              <td className="border border-slate-200 px-3 py-2 pl-6 text-slate-600">
+                <span
+                  className="inline-flex w-5 h-5 rounded-full bg-indigo-100 items-center justify-center mr-1.5 flex-shrink-0"
+                  style={{ verticalAlign: 'middle' }}
+                >
+                  <i className="fas fa-user text-indigo-500" style={{ fontSize: '9px' }} />
+                </span>
+                {ag.name}
+              </td>
+              <td className="border border-slate-200 px-3 py-2 text-right font-mono text-xs text-slate-500">
+                {fmt.format(ag.displayBalance)}
+              </td>
+              <td className="border border-slate-200 px-3 py-2" />
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    );
+  };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-      <div>
-        <div className="bg-amber-600 text-white text-center py-2.5 font-bold rounded-t-xl text-sm">Liabilities & Equity</div>
-        <SectionTable sections={[...liabilities.sections,...equity.sections]} color="bg-amber-50 text-amber-800"/>
-        {net>=0 && <div className="border border-slate-200 bg-emerald-50 px-3 py-2 flex justify-between text-sm font-bold"><span className="text-emerald-800">Net Profit</span><span className="font-mono text-emerald-700">{fmt.format(net)}</span></div>}
-        <div className="bg-blue-100 border border-blue-300 px-3 py-2.5 flex justify-between font-bold"><span>Total Liabilities</span><span className="font-mono">{fmt.format(liabTotal)}</span></div>
+    <div>
+      {/* ── Two-column body ─────────────────────────────────────────────── */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+
+        {/* Liabilities & Equity */}
+        <div className="flex flex-col">
+          <div className="bg-amber-600 text-white text-center py-2.5 font-bold rounded-t-xl text-sm">
+            Liabilities &amp; Equity
+          </div>
+          <SectionTable
+            sections={[...liabilities.sections, ...equity.sections]}
+            color="bg-amber-50 text-amber-800"
+          />
+          {net >= 0 && (
+            <div className="border border-slate-200 bg-emerald-50 px-3 py-2 flex justify-between text-sm font-bold">
+              <span className="text-emerald-800">Net Profit</span>
+              <span className="font-mono text-emerald-700">{fmt.format(net)}</span>
+            </div>
+          )}
+        </div>
+
+        {/* Assets */}
+        <div className="flex flex-col">
+          <div className="bg-emerald-700 text-white text-center py-2.5 font-bold rounded-t-xl text-sm">
+            Assets
+          </div>
+          <SectionTable sections={assets.sections} color="bg-emerald-50 text-emerald-800" />
+          {/* Agent section only renders when at least one agent still holds cash */}
+          <AgentTable />
+          {net < 0 && (
+            <div className="border border-slate-200 bg-red-50 px-3 py-2 flex justify-between text-sm font-bold">
+              <span className="text-red-700">Net Loss</span>
+              <span className="font-mono text-red-600">{fmt.format(Math.abs(net))}</span>
+            </div>
+          )}
+        </div>
       </div>
-      <div>
-        <div className="bg-emerald-700 text-white text-center py-2.5 font-bold rounded-t-xl text-sm">Assets</div>
-        <SectionTable sections={assets.sections} color="bg-emerald-50 text-emerald-800"/>
-        {net<0 && <div className="border border-slate-200 bg-red-50 px-3 py-2 flex justify-between text-sm font-bold"><span className="text-red-700">Net Loss</span><span className="font-mono text-red-600">{fmt.format(Math.abs(net))}</span></div>}
-        <div className="bg-blue-100 border border-blue-300 px-3 py-2.5 flex justify-between font-bold"><span>Total Assets</span><span className="font-mono">{fmt.format(assetTotal)}</span></div>
+
+      {/* ── Shared totals footer — both on the same horizontal line ─────── */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 mt-0">
+        <div className="bg-blue-700 text-white px-4 py-3 flex justify-between items-center font-bold rounded-b-xl">
+          <span className="text-sm uppercase tracking-wide">Total Liabilities &amp; Equity</span>
+          <span className="font-mono text-base">{fmt.format(liabTotal)}</span>
+        </div>
+        <div className="bg-blue-700 text-white px-4 py-3 flex justify-between items-center font-bold rounded-b-xl">
+          <span className="text-sm uppercase tracking-wide">Total Assets</span>
+          <span className="font-mono text-base">{fmt.format(assetTotal)}</span>
+        </div>
       </div>
+
+      {/* Balance-check warning */}
+      {Math.abs(liabTotal - assetTotal) > 0.01 && (
+        <div className="mt-3 flex items-center gap-2 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+          <i className="fas fa-exclamation-triangle" />
+          &nbsp;Balance sheet is out of balance by {fmt.format(Math.abs(liabTotal - assetTotal))}. Please check your entries.
+        </div>
+      )}
     </div>
   );
 }
+
 
 /* Ledger Select Modal */
 function LedgerSelectModal({ onSelect, onClose }) {

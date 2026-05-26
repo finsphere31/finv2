@@ -81,7 +81,8 @@ router.post('/login', async (req, res) => {
       companyName: company.name,
       logo: company.logo,
       plan: company.plan,
-      daysRemaining: company.daysRemaining
+      daysRemaining: company.daysRemaining,
+      assignedAccounts: agent.assignedAccounts || []
     });
 
   } catch (err) { res.status(500).json({ error: err.message }); }

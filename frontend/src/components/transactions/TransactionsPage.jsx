@@ -86,17 +86,66 @@ export default function TransactionsPage({ preSelectAccId }) {
   const [fTo,       setFTo]       = useState('');
   const [fText,     setFText]     = useState('');
   const searchRef = useRef(null);
-  const { isAdmin, user } = useAuth();
+
+  // FIX: Keep a ref that always holds the latest cashAccs value so selectAccount
+  // can read it synchronously without relying on a stale closure.
+  const cashAccsRef = useRef([]);
+
+  const { isAdmin, user, isAgent, assignedAccounts } = useAuth();
   const toast = useToast();
 
   /* load cash/bank accounts */
-  useEffect(()=>{
-    api.get('/accounts?category=ledger').then(r=>{
-      const liq = r.data.filter(a=>a.type==='cash'||a.type==='bank');
-      setCashAccs(liq);
-      if (liq.length) setForm(f=>({...f,secAccId:liq[0]._id}));
-    }).catch(()=>{});
-  },[]);
+  useEffect(() => {
+    const loadCashAccounts = async () => {
+      try {
+        const r = await api.get('/accounts?category=ledger');
+
+        let liq = r.data.filter(
+          a => a.type === 'cash' || a.type === 'bank'
+        );
+
+        // Agent safe filtering
+        if (user?.role === 'agent') {
+          liq = liq.filter(a => a.status !== 'inactive');
+        }
+
+        setCashAccs(liq);
+        cashAccsRef.current = liq; // FIX: keep ref in sync immediately after load
+
+        // Ensure dropdown always has value
+        setForm(prev => ({
+          ...prev,
+          secAccId:
+            prev.secAccId ||
+            liq[0]?._id ||
+            ''
+        }));
+      } catch (err) {
+        console.error('Failed to load mode/accounts', err);
+        setCashAccs([]);
+        cashAccsRef.current = [];
+      }
+    };
+
+    loadCashAccounts();
+  }, [user]);
+
+  // FIX: Keep cashAccsRef in sync on every render so it never lags behind state.
+  useEffect(() => {
+    cashAccsRef.current = cashAccs;
+  }, [cashAccs]);
+
+  // FIX: When cashAccs loads (or changes) and an account is already selected
+  // but secAccId is not yet populated (race condition / preSelectAccId path),
+  // fill in the first available account so the dropdown is never blank.
+  useEffect(() => {
+    if (cashAccs.length > 0) {
+      setForm(prev => ({
+        ...prev,
+        secAccId: prev.secAccId || cashAccs[0]._id,
+      }));
+    }
+  }, [cashAccs]);
 
   /* pre-select account from customer profile */
   useEffect(()=>{
@@ -153,7 +202,20 @@ export default function TransactionsPage({ preSelectAccId }) {
       }
     }
     setTxTypes(types);
-    setForm(f=>({...f, type:types[0]?.v||'', date:dateNow()}));
+
+    // FIX: Read from the ref so we always get the latest loaded list regardless
+    // of whether the cashAccs state update has flushed yet. This prevents the
+    // Mode / Account dropdown from being blank when an agent selects an account
+    // shortly after the component mounts (race condition between the ledger
+    // accounts fetch and the account-selection click).
+    const latestCashAccs = cashAccsRef.current;
+
+    setForm(f => ({
+      ...f,
+      type: types[0]?.v || '',
+      date: dateNow(),
+      secAccId: f.secAccId || latestCashAccs[0]?._id || '',
+    }));
   };
 
   const handleSubmit = async e => {
@@ -243,14 +305,17 @@ export default function TransactionsPage({ preSelectAccId }) {
                   <div className="grid grid-cols-2 gap-3">
                     <div><label className="label">Mode / Account</label>
                       <select className="select" value={form.secAccId} onChange={e=>setForm(f=>({...f,secAccId:e.target.value}))} required>
-                        {cashAccs.map(a=><option key={a._id} value={a._id}>{a.name}{isAdmin?` (${fmt.format(a.balance)})`:''}</option>)}
+                        {cashAccs.length > 0
+                          ? cashAccs.map(a=><option key={a._id} value={a._id}>{a.name}{isAdmin?` (${fmt.format(a.balance)})`:''}</option>)
+                          : <option value="" disabled>No accounts available</option>
+                        }
                       </select></div>
                     <div><label className="label">Amount (₹) *</label>
                       <input type="number" step="0.01" min="0.01" className="input" value={form.amt} onChange={e=>setForm(f=>({...f,amt:e.target.value}))} placeholder="0.00" required/></div>
                   </div>
                   <div><label className="label">Narration</label>
                     <input className="input" value={form.desc} onChange={e=>setForm(f=>({...f,desc:e.target.value}))} placeholder="Optional description"/></div>
-                  <button type="submit" disabled={saving} className="btn btn-primary w-full">
+                  <button type="submit" disabled={saving||!form.secAccId} className="btn btn-primary w-full">
                     {saving?<span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin"/>:<i className="fas fa-check"/>}
                     Save Transaction
                   </button>

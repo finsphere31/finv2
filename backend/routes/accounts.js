@@ -16,10 +16,20 @@ router.get('/', authMiddleware, tenantGuard, async (req, res) => {
     if (type) query.type = type;
     if (status) query.status = status;
 
-    // Agents only see assigned accounts
+    // Agents can access:
+    // 1. Ledger accounts (cash/bank) - shared resources for all agents
+    // 2. Their assigned customer accounts
     if (req.user.role === 'agent') {
       const agent = await Agent.findOne({ _id: req.user.agentId, companyId: req.companyId });
-      if (agent) query._id = { $in: agent.assignedAccounts };
+      if (agent) {
+        if (category === 'ledger') {
+          // Agents can access all ledger accounts (cash/bank) for deposits
+          // No filter by assignedAccounts
+        } else {
+          // Agents can only access their assigned customer accounts
+          query._id = { $in: agent.assignedAccounts };
+        }
+      }
     }
 
     const accounts = await Account.find(query).populate('custId', 'name custNo');
@@ -43,7 +53,7 @@ router.get('/:id', authMiddleware, tenantGuard, async (req, res) => {
 // POST create customer account
 router.post('/', authMiddleware, tenantGuard, async (req, res) => {
   try {
-    const { custId, typeName, opDate, roi, period, periodType, maturityDate, guarantor } = req.body;
+    const { custId, typeName, opDate, roi, period, periodType, maturityDate, guarantor, depositType } = req.body;
 
     const typeObj = await AccountType.findOne({ companyId: req.companyId, name: typeName });
     if (!typeObj) return res.status(400).json({ error: 'Account type not found' });
@@ -70,7 +80,8 @@ router.post('/', authMiddleware, tenantGuard, async (req, res) => {
       period: period || null,
       periodType: periodType || 'months',
       maturityDate: maturityDate || null,
-      guarantor: guarantor || ''
+      guarantor: guarantor || '',
+      depositType: depositType || ''
     });
     await account.save();
 
@@ -143,6 +154,32 @@ router.patch('/:id/status', authMiddleware, tenantGuard, async (req, res) => {
       return res.status(400).json({ error: 'Cannot deactivate account with non-zero balance' });
     }
     account.status = status;
+    await account.save();
+    res.json(account);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// PUT update account
+router.put('/:id', authMiddleware, tenantGuard, async (req, res) => {
+  try {
+    const { type, opDate, roi, period, periodType, maturityDate, guarantor, depositType, status } = req.body;
+    
+    const account = await Account.findOne({ _id: req.params.id, companyId: req.companyId });
+    if (!account) return res.status(404).json({ error: 'Not found' });
+
+    // Update editable fields
+    if (type !== undefined) account.type = type;
+    if (opDate !== undefined) account.opDate = opDate;
+    if (roi !== undefined) account.roi = roi;
+    if (period !== undefined) account.period = period;
+    if (periodType !== undefined) account.periodType = periodType;
+    if (maturityDate !== undefined) account.maturityDate = maturityDate;
+    if (guarantor !== undefined) account.guarantor = guarantor;
+    if (depositType !== undefined) account.depositType = depositType;
+    if (status !== undefined) account.status = status;
+
     await account.save();
     res.json(account);
   } catch (err) {

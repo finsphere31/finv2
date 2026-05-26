@@ -38,5 +38,7 @@ app.use('/api/settings', settingRoutes);
 
 app.get('/api/health', (req, res) => res.json({ status: 'ok', time: new Date() }));
 
+
+
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => console.log(`FinSphere Server running on port ${PORT}`));
